@@ -1,0 +1,444 @@
+"""
+Audio Speed Calculator Telegram Bot
+====================================
+Install dependencies:
+    pip install python-telegram-bot==20.7
+
+Run:
+    python audio_speed_bot.py
+
+Set your token in BOT_TOKEN below.
+"""
+
+import json
+import os
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ConversationHandler, filters, ContextTypes
+)
+
+# ─── CONFIG ──────────────────────────────────────────────────────────────────
+BOT_TOKEN = "8857621030:AAHt9gVQrPUbvlAgiCwMt7mqLGphilrWG-E"
+DATA_FILE = "groups_data.json"
+
+# ─── STATES ──────────────────────────────────────────────────────────────────
+WAITING_GROUP_NAME   = 2
+WAITING_GROUP_AUDIOS = 3
+
+# ─── DATA HELPERS ────────────────────────────────────────────────────────────
+
+def load_data() -> dict:
+    if os.path.exists(DATA_FILE):
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+def save_data(data: dict):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+def get_user_groups(user_id: int) -> dict:
+    data = load_data()
+    return data.get(str(user_id), {})
+
+def save_user_groups(user_id: int, groups: dict):
+    data = load_data()
+    data[str(user_id)] = groups
+    save_data(data)
+
+# ─── FORMATTING ──────────────────────────────────────────────────────────────
+
+def format_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+def speeds_table(total_seconds: float) -> str:
+    lines = ["⏱ *Duration at different speeds:*\n"]
+    lines.append(f"🔹 1.0x  (original) ─ `{format_duration(total_seconds)}`")
+    for sp in [1.25, 1.5, 1.75, 2.0]:
+        lines.append(f"🔸 {sp}x  ──────── `{format_duration(total_seconds / sp)}`")
+    return "\n".join(lines)
+
+# ─── MAIN MENU ───────────────────────────────────────────────────────────────
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton("🎧 Calculate Audios")],
+        [KeyboardButton("📁 Add Audio Group")],
+        [KeyboardButton("📋 My Groups")],
+    ],
+    resize_keyboard=True,
+    one_time_keyboard=False,
+)
+
+async def show_main_menu(update: Update, text: str = "Choose an option 👇"):
+    await update.effective_message.reply_text(text, reply_markup=MAIN_KEYBOARD)
+
+# ─── /start ──────────────────────────────────────────────────────────────────
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await show_main_menu(
+        update,
+        "Welcome! 👋\nJust send me any audio(s) anytime and I'll calculate their duration at different speeds.\n\nOr use the menu below:"
+    )
+    return ConversationHandler.END
+
+# ─── DIRECT AUDIO HANDLER (works anytime, no button needed) ──────────────────
+
+import asyncio
+
+async def flush_direct_audios(context: ContextTypes.DEFAULT_TYPE, chat_id: int, bot):
+    """
+    Called after a short delay. Sends individual tables + combined total
+    for all buffered direct audios, then clears the buffer.
+    """
+    await asyncio.sleep(1.5)  # wait 1.5s for more audios in the same batch
+
+    # Re-check in case another flush was already triggered
+    if not context.user_data.get("direct_audios"):
+        return
+
+    audios = context.user_data.pop("direct_audios", [])
+    context.user_data.pop("direct_flush_task", None)
+
+    if len(audios) == 1:
+        # Single audio — just send the table, no combined section needed
+        d = audios[0]
+        await bot.send_message(chat_id=chat_id, text=speeds_table(d), parse_mode="Markdown")
+    else:
+        # Multiple audios — send each individually, then the combined total
+        for i, d in enumerate(audios, 1):
+            header = f"🎙 *Audio {i} of {len(audios)}* — `{format_duration(d)}`\n\n"
+            await bot.send_message(chat_id=chat_id, text=header + speeds_table(d), parse_mode="Markdown")
+
+        total = sum(audios)
+        combined = (
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🗂 *Combined total — {len(audios)} audios*\n\n"
+            + speeds_table(total)
+        )
+        await bot.send_message(chat_id=chat_id, text=combined, parse_mode="Markdown")
+
+
+async def handle_direct_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Buffers incoming audios for 1.5 s, then sends individual + combined tables.
+    """
+    msg = update.message
+    audio = msg.voice or msg.audio or msg.video_note
+    if not audio:
+        return
+
+    # Accumulate durations
+    if "direct_audios" not in context.user_data:
+        context.user_data["direct_audios"] = []
+    context.user_data["direct_audios"].append(audio.duration)
+
+    # Cancel any pending flush and reschedule
+    existing_task = context.user_data.get("direct_flush_task")
+    if existing_task and not existing_task.done():
+        existing_task.cancel()
+
+    task = asyncio.ensure_future(
+        flush_direct_audios(context, msg.chat_id, context.bot)
+    )
+    context.user_data["direct_flush_task"] = task
+
+# ─── BUTTON: Calculate Audios (just a hint — real work done by direct handler) ──
+
+async def btn_calculate_audios(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🎧 Go ahead — send one or more audio files and I'll calculate each one instantly!",
+        reply_markup=MAIN_KEYBOARD,
+    )
+    return ConversationHandler.END
+
+# ─── BUTTON: Add Group ────────────────────────────────────────────────────────
+
+async def btn_add_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["group_audios"] = []
+    await update.message.reply_text(
+        "📁 Enter a name for the new group:",
+        reply_markup=MAIN_KEYBOARD,
+    )
+    return WAITING_GROUP_NAME
+
+async def handle_group_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = update.message.text.strip()
+    if name in ["🎧 Calculate Audios", "📁 Add Audio Group", "📋 My Groups"]:
+        await update.message.reply_text("⚠️ That name is reserved, please choose another.")
+        return WAITING_GROUP_NAME
+
+    context.user_data["group_name"] = name
+    context.user_data["group_audios"] = []
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Done Adding", callback_data="finish_group")]
+    ])
+    await update.message.reply_text(
+        f'📁 Group: *{name}*\n\nSend your audios one by one, then press *Done Adding* when finished.',
+        parse_mode="Markdown",
+        reply_markup=keyboard,
+    )
+    return WAITING_GROUP_AUDIOS
+
+async def handle_group_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+
+    if msg.voice:
+        audio_obj, file_type = msg.voice, "voice"
+    elif msg.audio:
+        audio_obj, file_type = msg.audio, "audio"
+    elif msg.video_note:
+        audio_obj, file_type = msg.video_note, "video_note"
+    else:
+        await msg.reply_text("⚠️ Please send voice or audio messages only.")
+        return WAITING_GROUP_AUDIOS
+
+    entry = {
+        "file_id": audio_obj.file_id,
+        "file_type": file_type,
+        "duration": audio_obj.duration,
+    }
+    context.user_data["group_audios"].append(entry)
+    count = len(context.user_data["group_audios"])
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ Done Adding ({count} audio{'s' if count != 1 else ''})", callback_data="finish_group")]
+    ])
+
+    done_msg_id = context.user_data.get("done_msg_id")
+    if done_msg_id:
+        # Silently update the Done button counter — no reply sent
+        try:
+            await context.bot.edit_message_reply_markup(
+                chat_id=msg.chat_id,
+                message_id=done_msg_id,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            sent = await msg.reply_text(
+                "Audio received! Send more or press Done when finished.",
+                reply_markup=keyboard,
+            )
+            context.user_data["done_msg_id"] = sent.message_id
+    else:
+        # First audio: send the Done button and save its message id
+        sent = await msg.reply_text(
+            "Audio received! Send more or press Done when finished.",
+            reply_markup=keyboard,
+        )
+        context.user_data["done_msg_id"] = sent.message_id
+
+    return WAITING_GROUP_AUDIOS
+
+async def finish_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    name = context.user_data.get("group_name", "Untitled")
+    audios = context.user_data.get("group_audios", [])
+
+    if not audios:
+        await query.message.reply_text("⚠️ No audios added! Group was not saved.")
+        await show_main_menu(update)
+        return ConversationHandler.END
+
+    user_id = update.effective_user.id
+    groups = get_user_groups(user_id)
+    groups[name] = audios
+    save_user_groups(user_id, groups)
+
+    total = sum(e["duration"] for e in audios)
+    result = f"✅ *Group saved: {name}*\n🎙 Audio count: {len(audios)}\n\n" + speeds_table(total)
+
+    await query.message.reply_text(result, parse_mode="Markdown", reply_markup=MAIN_KEYBOARD)
+    context.user_data.clear()
+    return ConversationHandler.END
+
+# ─── BUTTON: My Groups ────────────────────────────────────────────────────────
+
+async def btn_my_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    groups = get_user_groups(user_id)
+
+    if not groups:
+        await update.message.reply_text(
+            "📋 You have no saved groups yet.\nUse '📁 Add Audio Group' to create one.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return ConversationHandler.END
+
+    buttons = [[InlineKeyboardButton(f"📂 {name}", callback_data=f"view_group::{name}")]
+               for name in groups]
+    buttons.append([InlineKeyboardButton("🗑 Delete a Group", callback_data="delete_menu")])
+
+    await update.message.reply_text(
+        f"📋 *Your Groups* ({len(groups)}):\nChoose a group to view its details:",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return ConversationHandler.END
+
+async def view_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    name = query.data.split("::", 1)[1]
+    user_id = update.effective_user.id
+    groups = get_user_groups(user_id)
+
+    if name not in groups:
+        await query.message.reply_text("⚠️ Group not found.")
+        return
+
+    audios = groups[name]
+
+    def get_duration(e):
+        return e["duration"] if isinstance(e, dict) else e
+
+    total = sum(get_duration(e) for e in audios)
+    audio_lines = "\n".join(
+        f"  {i+1}. `{format_duration(get_duration(e))}`" for i, e in enumerate(audios)
+    )
+
+    text = (
+        f"📂 *{name}*\n"
+        f"🎙 Audio count: {len(audios)}\n\n"
+        f"*Audio list:*\n{audio_lines}\n\n"
+        + speeds_table(total)
+    )
+
+    back_btn = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔙 Back to Groups", callback_data="back_to_groups")]
+    ])
+    await query.message.reply_text(text, parse_mode="Markdown", reply_markup=back_btn)
+
+    # Send actual audio files
+    await query.message.reply_text("🎧 *Here are your audio files:*", parse_mode="Markdown")
+    for i, entry in enumerate(audios):
+        if not isinstance(entry, dict):
+            await query.message.reply_text(
+                f"⚠️ Audio {i+1}: file not available (saved before this feature was added)."
+            )
+            continue
+
+        caption = f"Audio {i+1} of {len(audios)} — {format_duration(entry['duration'])}"
+        fid = entry["file_id"]
+        ft  = entry.get("file_type", "voice")
+
+        if ft == "voice":
+            await query.message.reply_voice(voice=fid, caption=caption)
+        elif ft == "audio":
+            await query.message.reply_audio(audio=fid, caption=caption)
+        elif ft == "video_note":
+            await query.message.reply_video_note(video_note=fid)
+
+async def back_to_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = update.effective_user.id
+    groups = get_user_groups(user_id)
+    buttons = [[InlineKeyboardButton(f"📂 {name}", callback_data=f"view_group::{name}")]
+               for name in groups]
+    buttons.append([InlineKeyboardButton("🗑 Delete a Group", callback_data="delete_menu")])
+    await query.message.reply_text(
+        f"📋 *Your Groups* ({len(groups)}):",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+async def delete_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = update.effective_user.id
+    groups = get_user_groups(user_id)
+    if not groups:
+        await query.message.reply_text("No groups to delete.")
+        return
+    buttons = [[InlineKeyboardButton(f"❌ {name}", callback_data=f"del_group::{name}")]
+               for name in groups]
+    buttons.append([InlineKeyboardButton("🔙 Back", callback_data="back_to_groups")])
+    await query.message.reply_text(
+        "Choose the group you want to delete:",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+async def del_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    name = query.data.split("::", 1)[1]
+    user_id = update.effective_user.id
+    groups = get_user_groups(user_id)
+    if name in groups:
+        del groups[name]
+        save_user_groups(user_id, groups)
+        await query.message.reply_text(
+            f"✅ Group deleted: *{name}*", parse_mode="Markdown", reply_markup=MAIN_KEYBOARD
+        )
+    else:
+        await query.message.reply_text("⚠️ Group not found.")
+
+# ─── CANCEL / FALLBACK ───────────────────────────────────────────────────────
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await show_main_menu(update, "Cancelled ✅")
+    return ConversationHandler.END
+
+async def unknown_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await show_main_menu(update, "Please use the buttons below 👇")
+    return ConversationHandler.END
+
+# ─── MAIN ────────────────────────────────────────────────────────────────────
+
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("start", start),
+            MessageHandler(filters.Regex("^🎧 Calculate Audios$"), btn_calculate_audios),
+            MessageHandler(filters.Regex("^📁 Add Audio Group$"), btn_add_group),
+            MessageHandler(filters.Regex("^📋 My Groups$"), btn_my_groups),
+            # Direct audio — calculate instantly without any button press
+            MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, handle_direct_audio),
+        ],
+        states={
+            WAITING_GROUP_NAME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_group_name),
+            ],
+            WAITING_GROUP_AUDIOS: [
+                MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, handle_group_audio),
+                CallbackQueryHandler(finish_group, pattern="^finish_group$"),
+            ],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            CommandHandler("start", start),
+            MessageHandler(filters.Regex("^🎧 Calculate Audios$"), btn_calculate_audios),
+            MessageHandler(filters.Regex("^📁 Add Audio Group$"), btn_add_group),
+            MessageHandler(filters.Regex("^📋 My Groups$"), btn_my_groups),
+            MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, handle_direct_audio),
+            MessageHandler(filters.TEXT, unknown_text),
+        ],
+    )
+
+    app.add_handler(conv)
+    app.add_handler(CallbackQueryHandler(view_group,     pattern="^view_group::"))
+    app.add_handler(CallbackQueryHandler(back_to_groups, pattern="^back_to_groups$"))
+    app.add_handler(CallbackQueryHandler(delete_menu,    pattern="^delete_menu$"))
+    app.add_handler(CallbackQueryHandler(del_group,      pattern="^del_group::"))
+
+    print("🤖 Bot is running...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
